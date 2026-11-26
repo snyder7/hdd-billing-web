@@ -39,7 +39,8 @@ input,select{padding:10px;border:1px solid var(--line);border-radius:10px;font-s
 .price{font-size:23px;font-weight:800;color:var(--green);margin-top:4px}
 .price small{font-size:12px;font-weight:600;color:var(--muted);margin-right:3px}
 .call{display:inline-block;align-self:flex-start;background:#fff3e0;color:#e65100;font-weight:800;font-size:15px;padding:5px 11px;border-radius:8px;margin-top:6px}
-.ask{margin-top:auto;text-align:center;padding:9px;border-radius:9px;background:#e8f7ee;color:#127a33;font-weight:700;text-decoration:none;font-size:13.5px}
+.asks{margin-top:auto;display:flex;gap:6px}
+.ask{flex:1;min-width:0;white-space:nowrap;text-align:center;padding:9px;border-radius:9px;background:#e8f7ee;color:#127a33;font-weight:700;text-decoration:none;font-size:13.5px}
 .empty{text-align:center;color:var(--muted);padding:50px 10px}
 footer{text-align:center;color:var(--muted);font-size:12.5px;padding:20px 10px 30px}
 #lb{position:fixed;inset:0;background:rgba(0,0,0,.92);z-index:50;display:none;flex-direction:column}
@@ -85,12 +86,22 @@ const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": 
 const rupee = n => "₹" + Math.round(n).toLocaleString("en-IN");
 let list = [], meta = {}, kind = "All", query = "", sort = "new";
 
-function waNumber() { const d = String(meta.phone || "").replace(/\D/g, ""); return d.length === 10 ? "91" + d : d; }
+function phones() {
+  const out = [];
+  for (const part of String(meta.phone || "").split(/[^\d+]+/)) {
+    const d = part.replace(/\D/g, ""); if (d.length <= 3) continue;
+    if (d.length > 12 && d.length % 10 === 0) for (let i = 0; i < d.length; i += 10) out.push(d.slice(i, i + 10));
+    else if (d.length === 12 && d.startsWith("91")) out.push(d.slice(2));
+    else out.push(d);
+  }
+  return [...new Set(out)];
+}
+const waOf = d => d.length === 10 ? "91" + d : d;
 function renderHeader() {
   if (meta.name) { $("#shopName").textContent = meta.name; document.title = meta.name + " - Stock List"; }
-  const c = [], n = waNumber();
-  if (meta.phone) c.push(`<a class="cbtn" href="tel:${esc(meta.phone)}">📞 Call</a>`);
-  if (n) c.push(`<a class="cbtn wa" href="https://wa.me/${n}?text=${encodeURIComponent("Hello, mujhe stock list ke baare mein poochna hai.")}">WhatsApp</a>`);
+  const c = [], ph = phones(), hi = encodeURIComponent("Hello, mujhe stock list ke baare mein poochna hai.");
+  ph.forEach(d => c.push(`<a class="cbtn" href="tel:+${waOf(d)}">📞 ${esc(d)}</a>`));
+  ph.forEach(d => c.push(`<a class="cbtn wa" href="https://wa.me/${waOf(d)}?text=${hi}">WhatsApp ${esc(d)}</a>`));
   $("#contact").innerHTML = c.join("");
 }
 function render() {
@@ -102,7 +113,7 @@ function render() {
   l.sort(sort === "low" ? (a, b) => price(a) - price(b) : sort === "high" ? (a, b) => (b.sellPrice || 0) - (a.sellPrice || 0) : (a, b) => (b.createdAt || 0) - (a.createdAt || 0));
   const last = list.reduce((m, i) => Math.max(m, i.updatedAt || 0), 0);
   $("#meta").textContent = list.length ? `${l.length} drives ON SALE` + (last ? " • Updated: " + new Date(last).toLocaleDateString("en-IN") : "") : "";
-  const n = waNumber();
+  const phs = phones();
   $("#grid").innerHTML = l.length ? l.map(i => {
     const ph = (i.photos || [])[0];
     const msg = encodeURIComponent(`Hello, mujhe ye chahiye: ${i.kind} ${i.brandModel} ${i.capacity}` + (i.sellPrice > 0 ? ` (${rupee(i.sellPrice)})` : ""));
@@ -111,7 +122,7 @@ function render() {
       <div class="body"><div class="kind">${esc(i.kind)}</div><div class="name">${esc(i.brandModel)}</div>
       <div class="cap">${esc(i.capacity)}${i.condition ? " • " + esc(i.condition) : ""}${i.warranty ? "<br>Warranty: " + esc(i.warranty) : ""}</div>
       ${i.sellPrice > 0 ? `<div class="price"><small>Price</small>${rupee(i.sellPrice)}</div>` : `<div class="call">DM for price</div>`}
-      ${n ? `<a class="ask" href="https://wa.me/${n}?text=${msg}">${i.sellPrice > 0 ? "WhatsApp par poochho" : "DM for price on WhatsApp"}</a>` : ""}</div></div>`;
+      ${phs.length ? `<div class="asks">${phs.map((d, k) => `<a class="ask" href="https://wa.me/${waOf(d)}?text=${msg}">${i.sellPrice > 0 ? "💬" : "DM"} ${phs.length > 1 ? "…" + d.slice(-4) : (i.sellPrice > 0 ? "WhatsApp" : "for price")}</a>`).join("")}</div>` : ""}</div></div>`;
   }).join("") : `<div class="empty" style="grid-column:1/-1">${list.length ? "Koi drive nahi mila." : "Abhi stock update ho raha hai. Thodi der baad dekhein."}</div>`;
 }
 onSnapshot(collection(db, "public_stock"), s => { list = s.docs.map(d => d.data()); render(); },
