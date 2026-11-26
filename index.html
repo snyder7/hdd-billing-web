@@ -145,7 +145,7 @@ label{display:block;font-size:12px;color:var(--muted);margin:10px 0 3px}
       <div id="ewList"></div>
     </section>
 
-    <div class="foot">Powered by Silicon Traders • v3.3</div>
+    <div class="foot">Powered by Silicon Traders • v3.4</div>
   </div>
   <button class="btn primary fab" id="fab" data-act="fab">+ Add Drive</button>
   <input type="file" id="restoreFile" accept=".json,application/json" class="hidden">
@@ -203,6 +203,8 @@ let editPhotos = [], editing = null, draft = null, restoreData = null;
 let shop = { name: "", address: "", phone: "", gstin: "", gstPercent: "", prefix: "INV-", nextNo: 1 };
 let unsubs = [], pendingWrites = false;
 let loadedDrives = false, loadedEw = false, resumed = false, billFilter = "All";
+const MC = { includeMetadataChanges: true };
+let fallbackTimer = null;
 let publicMap = new Map(), publicMeta = null, publicServer = false, driveServer = false, metaLoaded = false, shopLoaded = false, ruleWarned = false, syncTimer = null, syncing = false, syncAgain = false;
 
 function blankItem() {
@@ -274,17 +276,20 @@ onAuthStateChanged(auth, u => {
 });
 function startListeners() {
   stopListeners();
-  const watch = (name, fn) => unsubs.push(onSnapshot(collection(db, name), snap => { fn(snap.docs.map(d => d.data()), snap); pendingWrites = snap.metadata.hasPendingWrites; render(); updateSync(); }, err => toast("Sync error: " + err.code)));
+  const watch = (name, fn) => unsubs.push(onSnapshot(collection(db, name), MC, snap => { fn(snap.docs.map(d => d.data()), snap); pendingWrites = snap.metadata.hasPendingWrites; render(); updateSync(); }, err => toast("Sync error: " + err.code)));
   watch("drives", (a, snap) => { items = a.map(normalize); if (!snap.metadata.fromCache) driveServer = true; loadedDrives = true; scheduleSync(); tryResume(); });
   watch("bills", a => { bills = a.map(normBill); });
   watch("ewaste", a => { ewaste = a.map(normEw).sort((x, y) => x.name.localeCompare(y.name)); loadedEw = true; tryResume(); });
-  unsubs.push(onSnapshot(doc(db, "settings", "shop"), s => { if (s.exists()) shop = { ...shop, ...s.data() }; if (!s.metadata.fromCache) shopLoaded = true; scheduleSync(); }));
-  unsubs.push(onSnapshot(collection(db, "public_stock"), snap => { publicMap = new Map(snap.docs.map(d => [d.id, d.data()])); if (!snap.metadata.fromCache) publicServer = true; scheduleSync(); },
+  unsubs.push(onSnapshot(doc(db, "settings", "shop"), MC, s => { if (s.exists()) shop = { ...shop, ...s.data() }; if (!s.metadata.fromCache) shopLoaded = true; scheduleSync(); }));
+  unsubs.push(onSnapshot(collection(db, "public_stock"), MC, snap => { publicMap = new Map(snap.docs.map(d => [d.id, d.data()])); if (!snap.metadata.fromCache) publicServer = true; scheduleSync(); },
     () => { if (!ruleWarned) { ruleWarned = true; toast("Public list ke liye Firebase rules update karo (UPDATE.md dekho)."); } }));
-  unsubs.push(onSnapshot(doc(db, "public_meta", "shop"), s => { publicMeta = s.exists() ? s.data() : null; if (!s.metadata.fromCache) metaLoaded = true; scheduleSync(); }, () => {}));
+  unsubs.push(onSnapshot(doc(db, "public_meta", "shop"), MC, s => { publicMeta = s.exists() ? s.data() : null; if (!s.metadata.fromCache) metaLoaded = true; scheduleSync(); }, () => {}));
+  clearTimeout(fallbackTimer);
+  fallbackTimer = setTimeout(() => { if (user && navigator.onLine && items.length) { driveServer = publicServer = metaLoaded = shopLoaded = true; scheduleSync(); } }, 8000);
   updateSync();
 }
 function stopListeners() {
+  clearTimeout(fallbackTimer);
   unsubs.forEach(u => u()); unsubs = []; items = []; bills = []; ewaste = []; publicMap = new Map(); publicMeta = null;
   publicServer = driveServer = metaLoaded = shopLoaded = false; loadedDrives = loadedEw = resumed = false; render();
 }
@@ -1051,9 +1056,13 @@ async function thumbsFor(it, key) {
   thumbCache.set(it.id, { key, th }); return th;
 }
 const publicItems = () => items.filter(i => i.status === "In Stock" && i.showPublic !== "0").sort((a, b) => a.kind.localeCompare(b.kind) || num(a.sellPrice) - num(b.sellPrice));
-async function syncPublic() {
-  if (!user || !driveServer || !publicServer) return;
-  if (syncing) { syncAgain = true; return; }
+let lastSyncErr = 0;
+async function syncPublic(force = false) {
+  const res = { wrote: 0, removed: 0, error: "" };
+  if (!user) return res;
+  if (force === true) { if (!items.length) { res.error = "Abhi drives load nahi hue, thodi der baad try karo"; return res; } }
+  else if (!driveServer || !publicServer) return res;
+  if (syncing) { syncAgain = true; return res; }
   syncing = true;
   try {
     const want = publicItems(), ids = new Set(want.map(i => i.id)), ops = [];
@@ -1063,15 +1072,24 @@ async function syncPublic() {
       const sig = hash(JSON.stringify(base) + key), cur = publicMap.get(it.id);
       if (cur && cur.sig === sig) continue;
       const photos = await thumbsFor(it, key);
-      ops.push(b => b.set(doc(db, "public_stock", it.id), { ...base, photos, sig, updatedAt: Date.now() }));
+      ops.push(b => b.set(doc(db, "public_stock", it.id), { ...base, photos, sig, updatedAt: Date.now() })); res.wrote++;
     }
-    for (const id of publicMap.keys()) if (!ids.has(id)) ops.push(b => b.delete(doc(db, "public_stock", id)));
+    for (const id of publicMap.keys()) if (!ids.has(id)) { ops.push(b => b.delete(doc(db, "public_stock", id))); res.removed++; }
     if (ops.length) await writeMany(ops);
-    if (metaLoaded && shopLoaded && (publicMeta ? (publicMeta.name !== shop.name || publicMeta.phone !== shop.phone || publicMeta.address !== shop.address) : (shop.name || shop.phone))) {
+    if ((force === true || (metaLoaded && shopLoaded)) && (publicMeta ? (publicMeta.name !== shop.name || publicMeta.phone !== shop.phone || publicMeta.address !== shop.address) : (shop.name || shop.phone))) {
       await setDoc(doc(db, "public_meta", "shop"), { name: shop.name || "", phone: shop.phone || "", address: shop.address || "", updatedAt: Date.now() });
     }
-  } catch (e) { console.warn("public sync", e); }
-  finally { syncing = false; if (syncAgain) { syncAgain = false; setTimeout(syncPublic, 800); } }
+  } catch (e) {
+    console.warn("public sync", e); res.error = e.code || e.message;
+    if (force !== true && Date.now() - lastSyncErr > 60000) { lastSyncErr = Date.now(); toast("Public list sync nahi hui: " + res.error); }
+  }
+  finally { syncing = false; if (syncAgain) { syncAgain = false; setTimeout(() => syncPublic(), 800); } }
+  return res;
+}
+function updPubStat() {
+  const el = $("#pubStat"); if (!el) return;
+  const want = publicItems(), live = want.filter(i => publicMap.has(i.id)).length;
+  el.innerHTML = `Public page par abhi: <b>${publicMap.size}</b> drives • App mein public hone layak: <b>${want.length}</b>` + (live < want.length ? ` <span style="color:var(--red)">• ${want.length - live} abhi chadhe nahi</span>` : ` <span style="color:var(--green)">• sab sync ✓</span>`);
 }
 const publicLink = () => new URL("stock.html", location.href).href;
 function listText() {
@@ -1090,7 +1108,8 @@ function openShare() {
   openModal(`<h3>Public Stock List</h3>
     <p class="sub">Ye link kholne par koi bhi (bina login) sirf ON SALE drives aur unke selling price dekh sakta hai. Serial, buying price, health jaisi cheezein bilkul nahi dikhti.</p>
     <label>Public link</label><input readonly value="${esc(publicLink())}" onclick="this.select()">
-    <div class="sub">Abhi public list mein <b>${publicItems().length}</b> drives hain.</div>
+    <div class="sub" id="pubStat"></div>
+    <button class="btn" style="width:100%;margin-bottom:8px" data-act="syncnow">🔄 Public list abhi update karo</button>
     <div class="row">
       <button class="btn primary grow" data-act="wa">WhatsApp par link bhejo</button>
       <button class="btn grow" data-act="copylink">Link copy</button>
@@ -1101,6 +1120,7 @@ function openShare() {
     </div>
     <div class="sub">WhatsApp group banakar uska link group mein bhej do; list apne aap update hoti rehti hai. Kisi drive ko chhupana ho to Edit mein "Public stock list mein dikhao" band karo.</div>
     <button class="btn grow" style="width:100%" data-act="closeModal">Band karo</button>`);
+  updPubStat();
 }
 
 // ---------- actions ----------
@@ -1140,6 +1160,7 @@ const actions = {
   resume: resumeDraft,
   draftdel: () => { if (confirm("Adhura bill hata dein?")) { clearDraftStore(); renderDraftBar(); } },
   draftdel2: () => { if (confirm("Ye adhura bill hata dein?")) closeModal(true); },
+  syncnow: async () => { toast("Sync ho raha hai…"); const r = await syncPublic(true); setTimeout(updPubStat, 1200); toast(r.error ? "Sync error: " + r.error : (r.wrote || r.removed ? `Update ho gaya: ${r.wrote} jode/badle, ${r.removed} hataye` : "Public list pehle se sahi hai")); },
   share: openShare, copylink: () => copyText(publicLink()), copylist: () => copyText(listText()),
   wa: () => window.open("https://wa.me/?text=" + encodeURIComponent((shop.name || "Silicon Traders") + " - ON SALE stock list (photo aur price ke saath):\n" + publicLink()), "_blank"),
   walist: async () => { const tx = listText(); if (navigator.share) { try { await navigator.share({ text: tx }); return; } catch (e) { if (e.name === "AbortError") return; } } window.open("https://wa.me/?text=" + encodeURIComponent(tx), "_blank"); },
